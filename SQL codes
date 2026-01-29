@@ -1,0 +1,252 @@
+1. Database Setup & Initial Validation
+CREATE DATABASE IncidentManagement;
+GO
+
+USE IncidentManagement;
+GO
+
+SELECT name
+FROM sys.databases;
+
+2. Raw Data Exploration
+SELECT * 
+FROM dbo.incidentlog;
+
+-- Total number of events
+SELECT COUNT(*) AS total_events
+FROM incidentlog;
+
+-- Total unique incidents
+SELECT COUNT(DISTINCT number) AS total_incidents
+FROM incidentlog;
+
+3. Data Quality & Sanity Checks
+3.1 Missing Critical Fields
+SELECT
+    COUNT(*) AS total_rows,
+    COUNT(opened_at) AS opened_present,
+    COUNT(resolved_at) AS resolved_present,
+    COUNT(closed_at) AS closed_present,
+    COUNT(made_sla) AS sla_present
+FROM incidentlog;
+
+3.2 Timestamp Validations
+-- Resolution before opening
+SELECT COUNT(*) AS invalid_resolution
+FROM incidentlog
+WHERE resolved_at < opened_at;
+
+-- Closure before resolution
+SELECT COUNT(*) AS invalid_closure
+FROM incidentlog
+WHERE closed_at < resolved_at;
+
+3.3 Duplicate Events (Expected in Event Logs)
+SELECT
+    number,
+    COUNT(*) AS event_count
+FROM incidentlog
+GROUP BY number
+ORDER BY event_count DESC;
+
+4. Data Standardization & Date Conversion Checks
+SELECT DISTINCT made_sla FROM incidentlog;
+SELECT DISTINCT active FROM incidentlog;
+SELECT DISTINCT knowledge FROM incidentlog;
+
+SELECT TOP 10
+    opened_at,
+    TRY_CONVERT(DATETIME, opened_at, 103) AS opened_fixed,
+    resolved_at,
+    TRY_CONVERT(DATETIME, resolved_at, 103) AS resolved_fixed
+FROM incidentlog;
+
+5. Creation of Clean Analytical View
+CREATE OR ALTER VIEW v_incident_clean AS
+SELECT
+    number AS incident_id,
+    incident_state,
+    active,
+    made_sla,
+
+    category,
+    subcategory,
+    priority,
+    impact,
+    urgency,
+
+    assignment_group,
+    assigned_to,
+
+    reopen_count,
+    reassignment_count,
+    sys_mod_count,
+    knowledge,
+
+    TRY_CONVERT(DATETIME, opened_at, 103)   AS opened_at,
+    TRY_CONVERT(DATETIME, resolved_at, 103) AS resolved_at,
+    TRY_CONVERT(DATETIME, closed_at, 103)   AS closed_at,
+
+    CASE
+        WHEN TRY_CONVERT(DATETIME, opened_at, 103) IS NOT NULL
+         AND TRY_CONVERT(DATETIME, resolved_at, 103) IS NOT NULL
+        THEN DATEDIFF(
+            MINUTE,
+            TRY_CONVERT(DATETIME, opened_at, 103),
+            TRY_CONVERT(DATETIME, resolved_at, 103)
+        )
+        ELSE NULL
+    END AS resolution_time_minutes
+FROM incidentlog;
+
+SELECT TOP 10 *
+FROM v_incident_clean;
+
+6. Incident Lifecycle Overview
+-- Events vs incidents
+SELECT
+    COUNT(*) AS total_events,
+    COUNT(DISTINCT incident_id) AS total_incidents
+FROM v_incident_clean;
+
+-- Unresolved events
+SELECT COUNT(*) AS unresolved_events
+FROM v_incident_clean
+WHERE resolved_at IS NULL;
+
+7. Resolution Time Analysis
+7.1 Overall Resolution Time
+SELECT
+    AVG(CAST(resolution_time_minutes AS BIGINT)) AS avg_resolution_minutes
+FROM v_incident_clean
+WHERE resolution_time_minutes IS NOT NULL;
+
+SELECT
+    AVG(CAST(resolution_time_minutes AS FLOAT)) / 60 AS avg_resolution_hours
+FROM v_incident_clean
+WHERE resolution_time_minutes IS NOT NULL;
+
+SELECT
+    MIN(resolution_time_minutes) AS min_minutes,
+    MAX(resolution_time_minutes) AS max_minutes
+FROM v_incident_clean
+WHERE resolution_time_minutes IS NOT NULL;
+
+7.2 Resolution Time by Priority
+SELECT
+    priority,
+    COUNT(*) AS resolved_events,
+    AVG(CAST(resolution_time_minutes AS BIGINT)) AS avg_resolution_minutes
+FROM v_incident_clean
+WHERE resolution_time_minutes IS NOT NULL
+GROUP BY priority
+ORDER BY priority;
+
+7.3 Resolution Time Distribution
+SELECT
+    CASE
+        WHEN resolution_time_minutes < 60 THEN '< 1 hour'
+        WHEN resolution_time_minutes BETWEEN 60 AND 1440 THEN '1 hour – 1 day'
+        WHEN resolution_time_minutes BETWEEN 1441 AND 10080 THEN '1 – 7 days'
+        ELSE '> 7 days'
+    END AS resolution_bucket,
+    COUNT(*) AS incidents
+FROM v_incident_clean
+WHERE resolution_time_minutes IS NOT NULL
+GROUP BY
+    CASE
+        WHEN resolution_time_minutes < 60 THEN '< 1 hour'
+        WHEN resolution_time_minutes BETWEEN 60 AND 1440 THEN '1 hour – 1 day'
+        WHEN resolution_time_minutes BETWEEN 1441 AND 10080 THEN '1 – 7 days'
+        ELSE '> 7 days'
+    END
+ORDER BY incidents DESC;
+
+8. SLA Performance Analysis
+-- Overall SLA compliance
+SELECT
+    made_sla,
+    COUNT(*) AS total_events
+FROM v_incident_clean
+GROUP BY made_sla;
+
+-- SLA by priority
+SELECT
+    priority,
+    made_sla,
+    COUNT(*) AS total_events
+FROM v_incident_clean
+GROUP BY priority, made_sla
+ORDER BY priority, made_sla;
+
+9. Root Cause Analysis
+9.1 Reassignments
+SELECT
+    reassignment_count,
+    COUNT(*) AS events,
+    AVG(CAST(resolution_time_minutes AS BIGINT)) AS avg_resolution_minutes
+FROM v_incident_clean
+WHERE resolution_time_minutes IS NOT NULL
+GROUP BY reassignment_count
+ORDER BY reassignment_count;
+
+9.2 Reopens
+SELECT
+    reopen_count,
+    COUNT(*) AS events,
+    AVG(CAST(resolution_time_minutes AS BIGINT)) AS avg_resolution_minutes
+FROM v_incident_clean
+WHERE resolution_time_minutes IS NOT NULL
+GROUP BY reopen_count
+ORDER BY reopen_count;
+
+10. Category, Team, and Location Performance
+-- Category-level analysis
+SELECT category,
+       COUNT(DISTINCT incident_id) AS total_incidents,
+       AVG(CAST(resolution_time_minutes AS BIGINT)) AS avg_resolution_minutes
+FROM v_incident_clean
+GROUP BY category
+ORDER BY total_incidents DESC;
+
+-- Assignment group performance
+SELECT 
+    assignment_group,
+    COUNT(DISTINCT incident_id) AS total_incidents,
+    AVG(CAST(resolution_time_minutes AS BIGINT)) AS avg_resolution_minutes,
+    SUM(CASE WHEN made_sla = 'false' THEN 1 ELSE 0 END) AS sla_misses
+FROM v_incident_clean
+GROUP BY assignment_group
+ORDER BY avg_resolution_minutes;
+
+11. Knowledge Usage Analysis
+-- Knowledge vs resolution time
+SELECT
+    knowledge,
+    COUNT(DISTINCT incident_id) AS total_incidents,
+    AVG(CAST(resolution_time_minutes AS BIGINT)) AS avg_resolution_minutes
+FROM v_incident_clean
+WHERE resolution_time_minutes IS NOT NULL
+GROUP BY knowledge;
+
+-- Knowledge vs reopen rate
+SELECT
+    knowledge,
+    AVG(CAST(reopen_count AS FLOAT)) AS avg_reopen_count
+FROM v_incident_clean
+GROUP BY knowledge;
+
+12. Early Warning Signal Detection
+SELECT
+    CASE
+        WHEN reassignment_count >= 3 THEN 'High early reassignment'
+        ELSE 'Low reassignment'
+    END AS early_signal,
+    AVG(CAST(resolution_time_minutes AS BIGINT)) AS avg_resolution_minutes
+FROM v_incident_clean
+WHERE resolution_time_minutes IS NOT NULL
+GROUP BY
+    CASE
+        WHEN reassignment_count >= 3 THEN 'High early reassignment'
+        ELSE 'Low reassignment'
+    END;
